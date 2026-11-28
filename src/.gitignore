@@ -1,2 +1,2 @@
-data/
 .agent/*
+__pycache__/
