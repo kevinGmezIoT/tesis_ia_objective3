@@ -3,14 +3,31 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+class CosineClassifier(nn.Module):
+    """Scaled cosine similarity classifier operating directly on unit-norm embeddings."""
+
+    def __init__(self, in_features: int, num_classes: int, scale: float = 16.0):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(int(num_classes), int(in_features)))
+        nn.init.xavier_uniform_(self.weight)
+        self.scale = float(scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_norm = F.normalize(x, p=2, dim=-1)
+        w_norm = F.normalize(self.weight, p=2, dim=-1)
+        return self.scale * F.linear(x_norm, w_norm)
+
+
 class ConcatMLPFusion(nn.Module):
     """
-    Baseline multimodal fusion: residual correction learned from concatenated [e_visual || e_gait].
+    Baseline multimodal fusion on the unit hypersphere:
+    fuses L2-normalized delta = L2Norm(MLP([e_visual || e_gait])) with bounded scalar gate <= max_gate.
     """
 
-    def __init__(self, embed_dim: int = 512, hidden_dim: int = 512, dropout: float = 0.2):
+    def __init__(self, embed_dim: int = 512, hidden_dim: int = 512, dropout: float = 0.2, max_gate: float = 0.5):
         super().__init__()
         self.embed_dim = int(embed_dim)
+        self.max_gate = float(max_gate)
         self.mlp = nn.Sequential(
             nn.Linear(embed_dim * 2, hidden_dim),
             nn.LayerNorm(hidden_dim),
@@ -18,12 +35,15 @@ class ConcatMLPFusion(nn.Module):
             nn.Dropout(p=dropout),
             nn.Linear(hidden_dim, embed_dim),
         )
-        self.alpha = nn.Parameter(torch.tensor(0.2))
+        # Starts around max_gate * sigmoid(-2.5) ~= 0.038 so Epoch-0 matches OE2 ViT calibration
+        self.alpha_logit = nn.Parameter(torch.tensor(-2.5))
 
     def forward(self, e_visual: torch.Tensor, e_gait: torch.Tensor, **kwargs):
         delta = self.mlp(torch.cat([e_visual, e_gait], dim=-1))
-        fused_raw = e_visual + self.alpha * delta
-        return fused_raw, self.alpha.detach().abs().mean()
+        delta_norm = F.normalize(delta, p=2, dim=-1)
+        gate = self.max_gate * torch.sigmoid(self.alpha_logit)
+        fused_raw = e_visual + gate * delta_norm
+        return fused_raw, delta_norm, gate.detach().mean()
 
 
 class CrossAttentionGatedFusion(nn.Module):
@@ -31,8 +51,7 @@ class CrossAttentionGatedFusion(nn.Module):
     Non-degenerate bidirectional Multi-Head Cross-Attention between:
       - ViT temporal frame tokens: V_tokens [B, T, embed_dim] (T=16)
       - GaitGL spatial-pyramid part tokens: G_tokens [B, 31, gait_part_dim]
-    Combined with a learned modality-aware residual gate so visual strength from OE2 is preserved
-    while gait parts resolve visually ambiguous pairs.
+    Normalized residual on the unit hypersphere with bounded adaptive gate <= max_gate.
     """
 
     def __init__(
@@ -43,9 +62,11 @@ class CrossAttentionGatedFusion(nn.Module):
         num_v_tokens: int = 16,
         num_g_tokens: int = 31,
         dropout: float = 0.15,
+        max_gate: float = 0.5,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
+        self.max_gate = float(max_gate)
         self.g_proj = nn.Sequential(
             nn.Linear(gait_part_dim, embed_dim),
             nn.LayerNorm(embed_dim),
@@ -93,13 +114,12 @@ class CrossAttentionGatedFusion(nn.Module):
             nn.GELU(),
             nn.Linear(128, embed_dim),
         )
-        # Initialize gate bias negatively so sigmoid(gate) starts ~0.12 (smooth start from OE2 ViT space)
-        nn.init.constant_(self.gate_net[-1].bias, -2.0)
+        # Starts around max_gate * sigmoid(-2.5) ~= 0.038 so Epoch-0 matches OE2 ViT calibration
+        nn.init.constant_(self.gate_net[-1].bias, -2.5)
 
     def _align_pos(self, pos: torch.Tensor, target_len: int) -> torch.Tensor:
         if pos.size(1) == target_len:
             return pos
-        # [1, L, D] -> [1, D, L] -> interpolate -> [1, target_len, D]
         interp = F.interpolate(pos.transpose(1, 2), size=target_len, mode="linear", align_corners=False)
         return interp.transpose(1, 2)
 
@@ -114,7 +134,6 @@ class CrossAttentionGatedFusion(nn.Module):
         v_tok = v_tokens + self._align_pos(self.v_pos, v_tokens.size(1))
         g_tok = g_tok + self._align_pos(self.g_pos, g_tok.size(1))
 
-        # Bidirectional cross-attention: (16 x 31) and (31 x 16)
         v_attn_out, _ = self.v_to_g_attn(query=v_tok, key=g_tok, value=g_tok, need_weights=False)
         v_res = self.ln_v1(v_tok + v_attn_out)
         v_res = self.ln_v2(v_res + self.ffn_v(v_res))
@@ -129,17 +148,17 @@ class CrossAttentionGatedFusion(nn.Module):
         g_ctx = (g_res * w_g).sum(dim=1)
 
         e_cross = self.cross_proj(torch.cat([v_ctx, g_ctx], dim=-1))
-        gate = torch.sigmoid(self.gate_net(torch.cat([e_visual, e_gait, e_cross], dim=-1)))
-        fused_raw = e_visual + gate * e_cross
-        return fused_raw, gate.detach().mean()
+        delta_norm = F.normalize(e_cross, p=2, dim=-1)
+        gate = self.max_gate * torch.sigmoid(self.gate_net(torch.cat([e_visual, e_gait, delta_norm], dim=-1)))
+        fused_raw = e_visual + gate * delta_norm
+        return fused_raw, delta_norm, gate.detach().mean()
 
 
 class MultimodalTeacher(nn.Module):
     """
     OE3 Multimodal Fusion Network (and frozen OE4 Teacher):
-      Combines ViT-Small/16 (OE2 RGB) + GaitGLNet (OE3 silhouettes) via either
-      Concatenation+MLP or Bidirectional Cross-Attention+Gating.
-    Includes asymmetric modality dropout during training so RGB does not starve gait signal.
+      Combines ViT-Small/16 (OE2 RGB) + GaitGLNet (OE3 silhouettes) on the unit hypersphere
+      with normalized residual delta, CosineClassifier, and asymmetric gait dropout.
     """
 
     def __init__(
@@ -149,9 +168,11 @@ class MultimodalTeacher(nn.Module):
         fusion_type: str = "cross_attention",
         embed_dim: int = 512,
         num_classes: int = 0,
-        p_drop_rgb: float = 0.15,
-        p_drop_gait: float = 0.10,
+        p_drop_rgb: float = 0.0,
+        p_drop_gait: float = 0.15,
         dropout: float = 0.15,
+        max_gate: float = 0.5,
+        cosine_scale: float = 16.0,
     ):
         super().__init__()
         if fusion_type not in ("concat_mlp", "cross_attention"):
@@ -164,43 +185,40 @@ class MultimodalTeacher(nn.Module):
         self.num_classes = int(num_classes)
         self.p_drop_rgb = float(p_drop_rgb)
         self.p_drop_gait = float(p_drop_gait)
+        self.max_gate = float(max_gate)
+        self.cosine_scale = float(cosine_scale)
 
         if self.p_drop_rgb + self.p_drop_gait >= 1.0:
             raise ValueError("p_drop_rgb + p_drop_gait must be < 1.0")
 
         if fusion_type == "concat_mlp":
-            self.fusion = ConcatMLPFusion(embed_dim=embed_dim, hidden_dim=embed_dim, dropout=dropout)
+            self.fusion = ConcatMLPFusion(
+                embed_dim=embed_dim,
+                hidden_dim=embed_dim,
+                dropout=dropout,
+                max_gate=max_gate,
+            )
         else:
             self.fusion = CrossAttentionGatedFusion(
                 embed_dim=embed_dim,
                 gait_part_dim=gait_branch.part_dim,
                 num_heads=4,
                 dropout=dropout,
+                max_gate=max_gate,
             )
 
-        self.bn_fusion = nn.BatchNorm1d(embed_dim)
-        self.bn_fusion.bias.requires_grad_(False)
-        nn.init.constant_(self.bn_fusion.weight, 1.0)
-        nn.init.constant_(self.bn_fusion.bias, 0.0)
-
         if self.num_classes > 0:
-            self.classifier = nn.Linear(embed_dim, self.num_classes, bias=False)
-            nn.init.normal_(self.classifier.weight, std=0.001)
-            self.aux_gait_classifier = nn.Linear(gait_branch.embed_dim, self.num_classes, bias=False)
-            nn.init.normal_(self.aux_gait_classifier.weight, std=0.001)
+            self.classifier = CosineClassifier(embed_dim, self.num_classes, scale=cosine_scale)
+            self.aux_cross_classifier = CosineClassifier(embed_dim, self.num_classes, scale=cosine_scale)
+            self.aux_gait_classifier = CosineClassifier(gait_branch.embed_dim, self.num_classes, scale=cosine_scale)
         else:
             self.classifier = None
+            self.aux_cross_classifier = None
             self.aux_gait_classifier = None
 
         self.train_stage = "fusion_only"
 
     def set_train_stage(self, stage: str):
-        """
-        Stages:
-          - 'fusion_only': freeze visual_branch and gait_branch; train fusion + BNNeck + classifiers.
-          - 'joint_partial': unfreeze top blocks of ViT + upper 3D blocks of GaitGL + fusion heads.
-          - 'frozen': freeze everything (for OE4 teacher inference).
-        """
         if stage not in ("fusion_only", "joint_partial", "frozen"):
             raise ValueError(f"Unknown train_stage: {stage}")
         self.train_stage = stage
@@ -210,11 +228,10 @@ class MultimodalTeacher(nn.Module):
                 p.requires_grad_(False)
             return
 
-        for mod in (self.fusion, self.bn_fusion, self.classifier, self.aux_gait_classifier):
+        for mod in (self.fusion, self.classifier, self.aux_cross_classifier, self.aux_gait_classifier):
             if mod is not None:
                 for p in mod.parameters():
                     p.requires_grad_(True)
-        self.bn_fusion.bias.requires_grad_(False)
 
         if stage == "fusion_only":
             self.visual_branch.set_freeze_stage("frozen")
@@ -225,26 +242,18 @@ class MultimodalTeacher(nn.Module):
 
     def train(self, mode: bool = True):
         super().train(mode)
-        # Keep frozen backbone BN statistics untouched in fusion_only stage
         if mode and self.train_stage == "fusion_only":
             self.visual_branch.eval()
             self.gait_branch.eval()
         return self
 
     def get_param_groups(self, fusion_lr: float, backbone_lr: float):
-        fusion_mods = [self.fusion, self.bn_fusion]
-        if self.classifier is not None:
-            fusion_mods.append(self.classifier)
-        if self.aux_gait_classifier is not None:
-            fusion_mods.append(self.aux_gait_classifier)
+        fusion_mods = [self.fusion]
+        for mod in (self.classifier, self.aux_cross_classifier, self.aux_gait_classifier):
+            if mod is not None:
+                fusion_mods.append(mod)
 
-        fusion_params = []
-        for mod in fusion_mods:
-            for name, p in mod.named_parameters():
-                if mod is self.bn_fusion and name == "bias":
-                    continue
-                fusion_params.append(p)
-
+        fusion_params = [p for mod in fusion_mods for p in mod.parameters()]
         backbone_params = []
         for branch in (self.visual_branch, self.gait_branch):
             for name, p in branch.named_parameters():
@@ -271,38 +280,42 @@ class MultimodalTeacher(nn.Module):
         e_gait = gait_out["embedding"]
         g_tokens = gait_out["part_tokens"]
 
+        v_tokens_in = v_tokens
+        e_gait_in = e_gait
+        g_tokens_in = g_tokens
+
         if self.training and (self.p_drop_rgb > 0.0 or self.p_drop_gait > 0.0):
             b = e_visual.size(0)
             r = torch.rand(b, device=e_visual.device)
-            keep_rgb = (r >= self.p_drop_rgb).to(e_visual.dtype)
-            keep_gait = ((r < self.p_drop_rgb) | (r >= self.p_drop_rgb + self.p_drop_gait)).to(e_gait.dtype)
+            # Never zero the residual skip e_visual; only attenuate v_tokens in cross-attention if p_drop_rgb > 0
+            if self.p_drop_rgb > 0.0:
+                keep_v_tok = (r >= self.p_drop_rgb).to(v_tokens.dtype)
+                v_tokens_in = v_tokens * keep_v_tok.view(b, 1, 1)
+            if self.p_drop_gait > 0.0:
+                keep_gait = ((r < self.p_drop_rgb) | (r >= self.p_drop_rgb + self.p_drop_gait)).to(e_gait.dtype)
+                e_gait_in = e_gait * keep_gait.unsqueeze(1)
+                g_tokens_in = g_tokens * keep_gait.view(b, 1, 1)
 
-            e_visual = e_visual * keep_rgb.unsqueeze(1)
-            v_tokens = v_tokens * keep_rgb.view(b, 1, 1)
-            e_gait = e_gait * keep_gait.unsqueeze(1)
-            g_tokens = g_tokens * keep_gait.view(b, 1, 1)
-
-        fused_raw, gate_mean = self.fusion(
+        fused_raw, delta_norm, gate_mean = self.fusion(
             e_visual=e_visual,
-            e_gait=e_gait,
-            v_tokens=v_tokens,
-            g_tokens=g_tokens,
+            e_gait=e_gait_in,
+            v_tokens=v_tokens_in,
+            g_tokens=g_tokens_in,
         )
-        fused_bn = self.bn_fusion(fused_raw)
-        embedding = F.normalize(fused_bn, p=2, dim=-1)
+        embedding = F.normalize(fused_raw, p=2, dim=-1)
 
         if not return_all:
             return embedding
 
-        logits = self.classifier(fused_bn) if self.classifier is not None else None
-        aux_gait_logits = (
-            self.aux_gait_classifier(gait_out["global_bn"]) if self.aux_gait_classifier is not None else None
-        )
+        logits = self.classifier(embedding) if self.classifier is not None else None
+        aux_cross_logits = self.aux_cross_classifier(delta_norm) if self.aux_cross_classifier is not None else None
+        aux_gait_logits = self.aux_gait_classifier(e_gait) if self.aux_gait_classifier is not None else None
         return {
             "fused_raw": fused_raw,
-            "fused_bn": fused_bn,
+            "delta_norm": delta_norm,
             "embedding": embedding,
             "logits": logits,
+            "aux_cross_logits": aux_cross_logits,
             "aux_gait_logits": aux_gait_logits,
             "e_visual": vis_out["e_visual"],
             "e_gait": gait_out["embedding"],

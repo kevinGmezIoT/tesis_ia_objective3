@@ -183,9 +183,11 @@ def main():
         fusion_type=cfg["model"]["fusion_type"],
         embed_dim=int(cfg["model"]["embed_dim"]),
         num_classes=train_ds.num_classes,
-        p_drop_rgb=float(cfg["train"].get("p_drop_rgb", 0.15)),
-        p_drop_gait=float(cfg["train"].get("p_drop_gait", 0.10)),
+        p_drop_rgb=float(cfg["train"].get("p_drop_rgb", 0.0)),
+        p_drop_gait=float(cfg["train"].get("p_drop_gait", 0.15)),
         dropout=float(cfg["model"].get("fusion_dropout", 0.15)),
+        max_gate=float(cfg["model"].get("max_gate", 0.5)),
+        cosine_scale=float(cfg["model"].get("cosine_scale", 16.0)),
     ).to(device)
 
     ce_loss_fn = CrossEntropyLabelSmooth(train_ds.num_classes, epsilon=float(cfg["loss"]["ce"]["label_smoothing"]))
@@ -221,8 +223,15 @@ def main():
 
     ce_w = float(cfg["loss"]["ce"].get("weight", 1.0))
     tri_w = float(cfg["loss"]["triplet"].get("weight", 1.0))
-    aux_gait_w = float(cfg["loss"].get("aux_gait_ce_weight", 0.2))
+    aux_cross_w = float(cfg["loss"].get("aux_cross_ce_weight", 0.25))
+    aux_gait_w = float(cfg["loss"].get("aux_gait_ce_weight", 0.15))
     val_freq = int(cfg["train"].get("val_freq", 1))
+
+    val_metrics_init = evaluate_val_reid(teacher, val_loader, device)
+    print(
+        f"Epoch 0 [init]: Val mAP={val_metrics_init['mAP']:.4f}, R1={val_metrics_init['rank1']:.4f}, "
+        f"R5={val_metrics_init['rank5']:.4f}, RIIC={val_metrics_init['riic']:.4f}"
+    )
 
     history = {
         "train_loss": [],
@@ -255,8 +264,10 @@ def main():
             with amp_autocast(device.type, enabled=(device.type == "cuda")):
                 out = teacher(rgb, sil, return_all=True)
                 loss_ce = ce_loss_fn(out["logits"], labels)
-                loss_tri = tri_loss_fn(F.normalize(out["fused_raw"], p=2, dim=-1), labels)
+                loss_tri = tri_loss_fn(out["embedding"], labels)
                 loss = ce_w * loss_ce + tri_w * loss_tri
+                if out["aux_cross_logits"] is not None and aux_cross_w > 0:
+                    loss = loss + aux_cross_w * ce_loss_fn(out["aux_cross_logits"], labels)
                 if stage == "joint_partial" and out["aux_gait_logits"] is not None and aux_gait_w > 0:
                     loss = loss + aux_gait_w * ce_loss_fn(out["aux_gait_logits"], labels)
 
@@ -329,6 +340,8 @@ def main():
             "vit_backbone": cfg["model"]["vit_backbone"],
             "embed_dim": int(cfg["model"]["embed_dim"]),
             "gait_part_dim": int(cfg["model"].get("gait_part_dim", 256)),
+            "max_gate": float(cfg["model"].get("max_gate", 0.5)),
+            "cosine_scale": float(cfg["model"].get("cosine_scale", 16.0)),
             "num_classes": train_ds.num_classes,
             "oe2_ckpt": args.oe2_ckpt,
             "gait_ckpt": args.gait_ckpt,
@@ -352,6 +365,7 @@ def main():
         "train_pids": train_ds.num_classes,
         "val_sequences": len(val_ds),
         "val_pids": val_ds.num_classes,
+        "init_val_mAP": float(val_metrics_init["mAP"]),
         "best_epoch": best_epoch + 1,
         "best_val_mAP": float(best_map),
         "elapsed_seconds": round(time.time() - t0, 2),

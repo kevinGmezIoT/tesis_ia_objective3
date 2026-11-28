@@ -178,6 +178,8 @@ def main():
             p_drop_rgb=0.0,
             p_drop_gait=0.0,
             dropout=float(cfg["model"].get("fusion_dropout", 0.15)),
+            max_gate=float(ckpt.get("max_gate", cfg["model"].get("max_gate", 0.5))),
+            cosine_scale=float(ckpt.get("cosine_scale", cfg["model"].get("cosine_scale", 16.0))),
         )
         model.load_state_dict(state_dict, strict=True)
         arch_label = f"multimodal_{fusion_type}"

@@ -120,9 +120,18 @@ class TestModelsAndLosses(unittest.TestCase):
                 fusion_type=fusion_type,
                 embed_dim=512,
                 num_classes=6,
-                p_drop_rgb=0.2,
-                p_drop_gait=0.1,
+                p_drop_rgb=0.0,
+                p_drop_gait=0.15,
             )
+            teacher.eval()
+            rgb_eval = torch.randn(3, 16, 3, 256, 128)
+            sil_eval = torch.rand(3, 16, 64, 44)
+            with torch.no_grad():
+                emb_init = teacher(rgb_eval, sil_eval, return_all=False)
+                emb_vis = teacher.visual_branch.forward_sequence(rgb_eval)["e_visual"]
+                cos_init = torch.nn.functional.cosine_similarity(emb_init, emb_vis, dim=-1).mean().item()
+            self.assertGreater(cos_init, 0.98, f"Epoch-0 similarity collapsed for {fusion_type}: {cos_init}")
+
             teacher.set_train_stage("fusion_only")
             teacher.train()
             self.assertFalse(teacher.visual_branch.training)
@@ -135,8 +144,12 @@ class TestModelsAndLosses(unittest.TestCase):
             out = teacher(rgb, sil, return_all=True)
             self.assertEqual(out["embedding"].shape, (4, 512))
             self.assertEqual(out["logits"].shape, (4, 6))
-            loss = out["logits"].sum()
+            self.assertEqual(out["aux_cross_logits"].shape, (4, 6))
+            loss = out["logits"].sum() + out["aux_cross_logits"].sum()
             loss.backward()
+            for name, param in teacher.fusion.named_parameters():
+                if param.grad is not None:
+                    self.assertTrue(torch.isfinite(param.grad).all(), f"Non-finite grad in {name}")
 
             # Test joint_partial unfreezes upper blocks and handles T=12 interpolation in cross_attention
             teacher.set_train_stage("joint_partial")

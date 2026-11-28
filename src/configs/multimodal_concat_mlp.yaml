@@ -22,20 +22,22 @@ model:
   gait_dropout: 0.15
   fusion_dropout: 0.2
   embed_dim: 512
+  max_gate: 0.5
+  cosine_scale: 16.0
 
 train:
-  epochs: 28
-  stage1_fusion_only_epochs: 12
+  epochs: 20
+  stage1_fusion_only_epochs: 10
   val_freq: 1
   warmup_epochs: 2
-  p_drop_rgb: 0.15
-  p_drop_gait: 0.10
+  p_drop_rgb: 0.0
+  p_drop_gait: 0.15
   batch:
     P: 4
     K: 4
   optimizer:
     fusion_lr: 0.0003
-    backbone_lr: 0.00001
+    backbone_lr: 0.000005
     weight_decay: 0.05
 
 loss:
@@ -45,4 +47,5 @@ loss:
   triplet:
     margin: 0.25
     weight: 1.0
-  aux_gait_ce_weight: 0.2
+  aux_cross_ce_weight: 0.25
+  aux_gait_ce_weight: 0.15

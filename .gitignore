@@ -1,4 +1,4 @@
-outputs/
+outputs*
 inputs/*
 !inputs/confirmed_ambiguous_identity_pairs.csv
 processed/silhouettes_64x44/
