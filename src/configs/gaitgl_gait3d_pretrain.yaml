@@ -1,0 +1,38 @@
+experiment:
+  name: gaitgl_gait3d_512
+  output_root: outputs/gait3d_pretrain
+  seed: 42
+
+data:
+  pkl_root: D:/open_datasets/Gait3D/Gait3D-sils-64-44-pkl
+  split_json: D:/open_datasets/Gait3D/Gait3D.json
+  sequence_len: 24
+  num_workers: 4
+  max_instances_per_pid: 16
+
+model:
+  part_dim: 256
+  embed_dim: 512
+  use_bn3d: true
+  dropout: 0.1
+
+train:
+  epochs: 50
+  val_freq: 5
+  warmup_epochs: 3
+  batch:
+    P: 16
+    K: 4
+  optimizer:
+    lr: 0.001
+    weight_decay: 0.0005
+    backbone_lr_mult: 1.0
+
+loss:
+  ce:
+    label_smoothing: 0.1
+  triplet:
+    margin: 0.2
+  part_ce_weight: 0.5
+  part_tri_weight: 0.5
+  global_tri_weight: 1.0

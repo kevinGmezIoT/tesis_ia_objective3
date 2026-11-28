@@ -1,0 +1,45 @@
+experiment:
+  name: gaitgl_gait3d_ft_sgreid
+  output_root: outputs/oe3_sgreid_5fold
+  seed: 42
+
+data:
+  root: D:/tesis_dev/result1/dataset/output
+  sil_cache_dir: processed/silhouettes_64x44
+  index_csv: processed/splits_5fold/fold_0.csv
+  sequence_len: 16
+  num_workers: 4
+  max_instances_per_pid: 32
+  exclude_unreliable_train: true
+
+model:
+  part_dim: 256
+  embed_dim: 512
+  use_bn3d: true
+  dropout: 0.15
+  pretrained_ckpt: outputs/gait3d_pretrain/gaitgl_gait3d_512/checkpoints/best.pth
+
+train:
+  epochs: 35
+  val_freq: 1
+  warmup_epochs: 3
+  batch:
+    P: 8
+    K: 4
+  optimizer:
+    lr: 0.0005
+    weight_decay: 0.001
+    backbone_lr_mult: 0.25
+  progressive_finetune:
+    enabled: true
+    freeze_epochs: 3
+    partial_unfreeze_epochs: 8
+
+loss:
+  ce:
+    label_smoothing: 0.1
+  triplet:
+    margin: 0.2
+  part_ce_weight: 0.5
+  part_tri_weight: 0.5
+  global_tri_weight: 1.0

@@ -1,0 +1,48 @@
+experiment:
+  name: multimodal_concat_mlp_sgreid
+  output_root: outputs/oe3_sgreid_5fold
+  seed: 42
+
+data:
+  root: D:/tesis_dev/result1/dataset/output
+  sil_cache_dir: processed/silhouettes_64x44
+  index_csv: processed/splits_5fold/fold_0.csv
+  image_size: [256, 128]
+  sequence_len: 16
+  num_workers: 4
+  color_jitter: true
+  max_instances_per_pid: 32
+
+model:
+  fusion_type: concat_mlp
+  vit_backbone: vit_small_patch16_224
+  vit_dropout: 0.1
+  gait_part_dim: 256
+  gait_use_bn3d: true
+  gait_dropout: 0.15
+  fusion_dropout: 0.2
+  embed_dim: 512
+
+train:
+  epochs: 28
+  stage1_fusion_only_epochs: 12
+  val_freq: 1
+  warmup_epochs: 2
+  p_drop_rgb: 0.15
+  p_drop_gait: 0.10
+  batch:
+    P: 4
+    K: 4
+  optimizer:
+    fusion_lr: 0.0003
+    backbone_lr: 0.00001
+    weight_decay: 0.05
+
+loss:
+  ce:
+    label_smoothing: 0.1
+    weight: 1.0
+  triplet:
+    margin: 0.25
+    weight: 1.0
+  aux_gait_ce_weight: 0.2
