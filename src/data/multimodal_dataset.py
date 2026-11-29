@@ -13,8 +13,11 @@ import torchvision.transforms.functional as TF
 
 from data.gait_dataset import (
     augment_silhouette_sequence,
+    build_contiguous_runs_dataframe,
     load_aligned_silhouette_sequence,
     normalize_sgreid_dataframe,
+    parse_frame_number_from_name,
+    sample_contiguous_window_indices,
     sample_temporal_indices,
 )
 
@@ -43,24 +46,44 @@ class MultimodalSGREIDDataset(Dataset):
         sil_cache_dir: str | None = None,
         split: str | None = "train",
         sequence_len: int = 16,
+        rgb_sequence_len: int | None = None,
         image_size: tuple[int, int] = (256, 128),
         is_train: bool = True,
         color_jitter: bool = True,
         return_metadata: bool = False,
         out_h: int = 64,
         out_w: int = 44,
+        grouping_mode: str = "cycle",
+        max_frame_gap: int = 1,
+        eval_full_run: bool = False,
+        max_eval_frames: int = 180,
     ):
         df = pd.read_csv(index_csv)
-        self.df = normalize_sgreid_dataframe(df, split=split)
+        df = normalize_sgreid_dataframe(df, split=split)
+        self.grouping_mode = str(grouping_mode)
+        if self.grouping_mode not in ("cycle", "contiguous_run"):
+            raise ValueError(f"Unsupported grouping_mode: {self.grouping_mode}")
+        if self.grouping_mode == "contiguous_run":
+            raw_n = len(df)
+            df = build_contiguous_runs_dataframe(df, max_frame_gap=max_frame_gap)
+            print(
+                f"[MultimodalSGREIDDataset split={split}] Grouped {raw_n} segments -> "
+                f"{len(df)} contiguous runs (max_frame_gap={max_frame_gap})"
+            )
+
+        self.df = df
         self.data_root = Path(data_root)
         self.sil_cache_dir = Path(sil_cache_dir) if sil_cache_dir else None
         self.sequence_len = int(sequence_len)
+        self.rgb_sequence_len = int(rgb_sequence_len) if rgb_sequence_len is not None else self.sequence_len
         self.image_size = tuple(image_size)
         self.is_train = bool(is_train)
         self.color_jitter = bool(color_jitter)
         self.return_metadata = bool(return_metadata)
         self.out_h = int(out_h)
         self.out_w = int(out_w)
+        self.eval_full_run = bool(eval_full_run)
+        self.max_eval_frames = int(max_eval_frames)
 
         self.pids_per_item = [int(p) for p in self.df["person_id"].tolist()]
         self.pids = sorted(set(self.pids_per_item))
@@ -101,25 +124,81 @@ class MultimodalSGREIDDataset(Dataset):
         pid = int(row["person_id"])
         label = self.pid2label[pid]
 
-        rgb_rel = str(row["frames_dir"]).replace("\\", "/")
-        rgb_dir = self.data_root / rgb_rel
-        frame_paths = sorted(glob.glob(os.path.join(str(rgb_dir), "*.jpg")))
-        if not frame_paths:
-            raise ValueError(f"No RGB frames found in {rgb_dir}")
+        if self.grouping_mode == "contiguous_run":
+            frame_paths: list[str] = []
+            frame_nums: list[int] = []
+            for sub_rgb_dir in row["constituent_frames_dirs"]:
+                sub_dir = self.data_root / str(sub_rgb_dir).replace("\\", "/")
+                sub_paths = sorted(
+                    glob.glob(os.path.join(str(sub_dir), "*.jpg")),
+                    key=parse_frame_number_from_name,
+                )
+                if not sub_paths:
+                    raise ValueError(f"No RGB frames found in {sub_dir}")
+                sub_nums = [parse_frame_number_from_name(p) for p in sub_paths]
+                if frame_nums and sub_nums[0] <= frame_nums[-1]:
+                    raise ValueError(
+                        f"Non-ascending frame numbers across concatenated run {seq_id}: "
+                        f"prev={frame_nums[-1]} >= next={sub_nums[0]}"
+                    )
+                frame_paths.extend(sub_paths)
+                frame_nums.extend(sub_nums)
 
-        sil_seq = load_aligned_silhouette_sequence(
-            sequence_id=seq_id,
-            silhouette_rel_dir=str(row["silhouette_dir"]),
-            data_root=self.data_root,
-            sil_cache_dir=self.sil_cache_dir,
-            out_h=self.out_h,
-            out_w=self.out_w,
-        )
+            sil_parts = [
+                load_aligned_silhouette_sequence(
+                    sequence_id=sub_sid,
+                    silhouette_rel_dir=sub_sil_dir,
+                    data_root=self.data_root,
+                    sil_cache_dir=self.sil_cache_dir,
+                    out_h=self.out_h,
+                    out_w=self.out_w,
+                )
+                for sub_sid, sub_sil_dir in zip(row["constituent_sequence_ids"], row["constituent_silhouette_dirs"])
+            ]
+            sil_seq = np.concatenate(sil_parts, axis=0)
 
-        n_rgb = len(frame_paths)
-        n_sil = sil_seq.shape[0]
-        rgb_indices = sample_temporal_indices(n_rgb, self.sequence_len, is_train=self.is_train)
-        sil_indices = _map_normalized_indices(n_rgb, n_sil, rgb_indices)
+            n_rgb = len(frame_paths)
+            n_sil = sil_seq.shape[0]
+            target_sil_len = 0 if (not self.is_train and self.eval_full_run) else self.sequence_len
+            sil_indices = sample_contiguous_window_indices(
+                n_sil,
+                target_sil_len,
+                is_train=self.is_train,
+                max_eval_frames=self.max_eval_frames,
+            )
+            rgb_bounds = _map_normalized_indices(n_sil, n_rgb, np.array([sil_indices[0], sil_indices[-1]]))
+            rgb_lo, rgb_hi = int(rgb_bounds[0]), int(rgb_bounds[1])
+            if rgb_hi <= rgb_lo:
+                rgb_indices = np.full(self.rgb_sequence_len, rgb_lo, dtype=int)
+            else:
+                rgb_indices = np.linspace(rgb_lo, rgb_hi, self.rgb_sequence_len).round().astype(int)
+            tracklet_key = str(row["tracklet_key"])
+        else:
+            rgb_rel = str(row["frames_dir"]).replace("\\", "/")
+            rgb_dir = self.data_root / rgb_rel
+            frame_paths = sorted(glob.glob(os.path.join(str(rgb_dir), "*.jpg")))
+            if not frame_paths:
+                raise ValueError(f"No RGB frames found in {rgb_dir}")
+
+            sil_seq = load_aligned_silhouette_sequence(
+                sequence_id=seq_id,
+                silhouette_rel_dir=str(row["silhouette_dir"]),
+                data_root=self.data_root,
+                sil_cache_dir=self.sil_cache_dir,
+                out_h=self.out_h,
+                out_w=self.out_w,
+            )
+
+            n_rgb = len(frame_paths)
+            n_sil = sil_seq.shape[0]
+            rgb_indices = sample_temporal_indices(n_rgb, self.rgb_sequence_len, is_train=self.is_train)
+            sil_indices = _map_normalized_indices(n_rgb, n_sil, rgb_indices)
+            trk_idx = row.get("tracklet_index", "")
+            tracklet_key = (
+                f"{pid}_{row.get('scene', '')}_{row.get('cam_id', '')}_t{int(trk_idx)}"
+                if trk_idx != "" and not pd.isna(trk_idx)
+                else ""
+            )
 
         do_flip = (random.random() < 0.5) if self.is_train else False
 
@@ -144,6 +223,7 @@ class MultimodalSGREIDDataset(Dataset):
         if self.return_metadata:
             metadata = {
                 "sequence_id": seq_id,
+                "tracklet_key": tracklet_key,
                 "person_id": pid,
                 "cam_id": str(row.get("cam_id", "")),
                 "scene": str(row.get("scene", "")),

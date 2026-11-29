@@ -16,7 +16,7 @@ from tqdm import tqdm
 import yaml
 
 from data.multimodal_dataset import MultimodalSGREIDDataset
-from data.sampler import BalancedPKSampler
+from data.sampler import BalancedPKSampler, HardVisualPKSampler
 from losses.reid_losses import BatchHardTripletLoss, CrossEntropyLabelSmooth
 from models.fusion import MultimodalTeacher
 from models.gaitgl import GaitGLNet
@@ -113,16 +113,32 @@ def main():
     set_seed(seed)
     device = resolve_device(args.device)
 
+    grouping_mode = str(cfg["data"].get("grouping_mode", "cycle"))
+    max_frame_gap = int(cfg["data"].get("max_frame_gap", 1))
+    eval_full_run = bool(cfg["data"].get("eval_full_run", False))
+    max_eval_frames = int(cfg["data"].get("max_eval_frames", 180))
+    rgb_seq_len = int(cfg["data"].get("rgb_sequence_len", cfg["data"]["sequence_len"]))
+    init_gate_logit = float(cfg["model"].get("init_gate_logit", -2.5))
+    stage2_mode = str(cfg["train"].get("stage2_mode", "joint_partial"))
+    if stage2_mode not in ("fusion_only", "joint_gait_only", "joint_partial"):
+        raise ValueError(f"Unsupported stage2_mode: {stage2_mode}")
+    hard_visual_mining = bool(cfg["train"].get("hard_visual_mining", False))
+
     train_ds = MultimodalSGREIDDataset(
         index_csv=cfg["data"]["index_csv"],
         data_root=cfg["data"]["root"],
         sil_cache_dir=cfg["data"].get("sil_cache_dir"),
         split="train",
         sequence_len=int(cfg["data"]["sequence_len"]),
+        rgb_sequence_len=rgb_seq_len,
         image_size=tuple(cfg["data"].get("image_size", [256, 128])),
         is_train=True,
         color_jitter=bool(cfg["data"].get("color_jitter", True)),
         return_metadata=False,
+        grouping_mode=grouping_mode,
+        max_frame_gap=max_frame_gap,
+        eval_full_run=False,
+        max_eval_frames=max_eval_frames,
     )
     val_ds = MultimodalSGREIDDataset(
         index_csv=cfg["data"]["index_csv"],
@@ -130,33 +146,30 @@ def main():
         sil_cache_dir=cfg["data"].get("sil_cache_dir"),
         split="val",
         sequence_len=int(cfg["data"]["sequence_len"]),
+        rgb_sequence_len=rgb_seq_len,
         image_size=tuple(cfg["data"].get("image_size", [256, 128])),
         is_train=False,
         color_jitter=False,
         return_metadata=True,
+        grouping_mode=grouping_mode,
+        max_frame_gap=max_frame_gap,
+        eval_full_run=eval_full_run,
+        max_eval_frames=max_eval_frames,
     )
 
     overlap = set(train_ds.pids) & set(val_ds.pids)
     if overlap:
         raise RuntimeError(f"Open-set violation: train and val overlap on PIDs {sorted(overlap)}")
-    print(f"Multimodal open-set verified: train={len(train_ds)} ({train_ds.num_classes} IDs), val={len(val_ds)} ({val_ds.num_classes} IDs)")
+    print(
+        f"Multimodal open-set verified [{grouping_mode} | stage2={stage2_mode} | hard_mining={hard_visual_mining}]: "
+        f"train={len(train_ds)} ({train_ds.num_classes} IDs), val={len(val_ds)} ({val_ds.num_classes} IDs)"
+    )
 
     p_val = int(cfg["train"]["batch"]["P"])
     k_val = int(cfg["train"]["batch"]["K"])
     batch_size = p_val * k_val
     num_workers = int(cfg["data"].get("num_workers", 4))
     max_inst = cfg["data"].get("max_instances_per_pid", 32)
-
-    train_loader = DataLoader(
-        train_ds,
-        batch_size=batch_size,
-        sampler=BalancedPKSampler(train_ds, batch_size, k_val, max_instances_per_pid=max_inst),
-        num_workers=num_workers,
-        pin_memory=(device.type == "cuda"),
-        persistent_workers=(num_workers > 0),
-        drop_last=True,
-    )
-    val_loader = DataLoader(val_ds, batch_size=max(16, batch_size), shuffle=False, num_workers=num_workers)
 
     visual_branch = ViTVisualAdapter(
         backbone_name=cfg["model"]["vit_backbone"],
@@ -167,6 +180,58 @@ def main():
         img_size=tuple(cfg["data"].get("image_size", [256, 128])),
     )
     visual_branch.load_oe2_checkpoint(args.oe2_ckpt, map_location="cpu")
+
+    if hard_visual_mining:
+        centroid_ds = MultimodalSGREIDDataset(
+            index_csv=cfg["data"]["index_csv"],
+            data_root=cfg["data"]["root"],
+            sil_cache_dir=cfg["data"].get("sil_cache_dir"),
+            split="train",
+            sequence_len=int(cfg["data"]["sequence_len"]),
+            rgb_sequence_len=rgb_seq_len,
+            image_size=tuple(cfg["data"].get("image_size", [256, 128])),
+            is_train=False,
+            color_jitter=False,
+            return_metadata=True,
+            grouping_mode=grouping_mode,
+            max_frame_gap=max_frame_gap,
+            eval_full_run=False,
+            max_eval_frames=max_eval_frames,
+        )
+        c_loader = DataLoader(centroid_ds, batch_size=max(16, batch_size), shuffle=False, num_workers=num_workers)
+        vb_tmp = visual_branch.to(device).eval()
+        by_pid_vecs: dict[int, list[np.ndarray]] = {}
+        with torch.no_grad():
+            for rgb_c, _, _, meta_c in tqdm(c_loader, desc="[Train RGB Centroids]", leave=False):
+                ev_c = vb_tmp.forward_sequence(rgb_c.to(device, non_blocking=True))["e_visual"].cpu().numpy()
+                for row_v, pid_c in zip(ev_c, meta_c["person_id"]):
+                    by_pid_vecs.setdefault(int(pid_c), []).append(row_v)
+        pid_centroids = {pid: np.mean(vs, axis=0) for pid, vs in by_pid_vecs.items()}
+        vb_tmp.cpu()
+        torch.cuda.empty_cache()
+        train_sampler = HardVisualPKSampler(
+            train_ds,
+            batch_size,
+            k_val,
+            pid_centroids=pid_centroids,
+            max_instances_per_pid=max_inst,
+            hard_pair_prob=float(cfg["train"].get("hard_pair_prob", 0.7)),
+            top_k_neighbors=int(cfg["train"].get("hard_top_k", 3)),
+        )
+    else:
+        train_sampler = BalancedPKSampler(train_ds, batch_size, k_val, max_instances_per_pid=max_inst)
+
+    train_loader = DataLoader(
+        train_ds,
+        batch_size=batch_size,
+        sampler=train_sampler,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+        persistent_workers=(num_workers > 0),
+        drop_last=True,
+    )
+    val_bs = 1 if eval_full_run else max(16, batch_size)
+    val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, num_workers=num_workers)
 
     gait_branch = GaitGLNet(
         part_dim=int(cfg["model"].get("gait_part_dim", 256)),
@@ -188,6 +253,7 @@ def main():
         dropout=float(cfg["model"].get("fusion_dropout", 0.15)),
         max_gate=float(cfg["model"].get("max_gate", 0.5)),
         cosine_scale=float(cfg["model"].get("cosine_scale", 16.0)),
+        init_gate_logit=init_gate_logit,
     ).to(device)
 
     ce_loss_fn = CrossEntropyLabelSmooth(train_ds.num_classes, epsilon=float(cfg["loss"]["ce"]["label_smoothing"]))
@@ -196,8 +262,9 @@ def main():
     opt_cfg = cfg["train"]["optimizer"]
     fusion_lr = float(opt_cfg["fusion_lr"])
     backbone_lr = float(opt_cfg["backbone_lr"])
+    freeze_visual = stage2_mode in ("fusion_only", "joint_gait_only")
     optimizer = optim.AdamW(
-        teacher.get_param_groups(fusion_lr=fusion_lr, backbone_lr=backbone_lr),
+        teacher.get_param_groups(fusion_lr=fusion_lr, backbone_lr=backbone_lr, freeze_visual=freeze_visual),
         lr=fusion_lr,
         weight_decay=float(opt_cfg.get("weight_decay", 0.05)),
     )
@@ -249,7 +316,7 @@ def main():
     t0 = time.time()
 
     for epoch in range(total_epochs):
-        stage = "fusion_only" if epoch < stage1_epochs else "joint_partial"
+        stage = "fusion_only" if epoch < stage1_epochs else stage2_mode
         teacher.set_train_stage(stage)
         teacher.train()
 
@@ -268,7 +335,7 @@ def main():
                 loss = ce_w * loss_ce + tri_w * loss_tri
                 if out["aux_cross_logits"] is not None and aux_cross_w > 0:
                     loss = loss + aux_cross_w * ce_loss_fn(out["aux_cross_logits"], labels)
-                if stage == "joint_partial" and out["aux_gait_logits"] is not None and aux_gait_w > 0:
+                if stage in ("joint_partial", "joint_gait_only") and out["aux_gait_logits"] is not None and aux_gait_w > 0:
                     loss = loss + aux_gait_w * ce_loss_fn(out["aux_gait_logits"], labels)
 
             if scaler is not None:
@@ -342,6 +409,14 @@ def main():
             "gait_part_dim": int(cfg["model"].get("gait_part_dim", 256)),
             "max_gate": float(cfg["model"].get("max_gate", 0.5)),
             "cosine_scale": float(cfg["model"].get("cosine_scale", 16.0)),
+            "init_gate_logit": init_gate_logit,
+            "grouping_mode": grouping_mode,
+            "rgb_sequence_len": rgb_seq_len,
+            "max_frame_gap": max_frame_gap,
+            "eval_full_run": eval_full_run,
+            "max_eval_frames": max_eval_frames,
+            "stage2_mode": stage2_mode,
+            "hard_visual_mining": hard_visual_mining,
             "num_classes": train_ds.num_classes,
             "oe2_ckpt": args.oe2_ckpt,
             "gait_ckpt": args.gait_ckpt,

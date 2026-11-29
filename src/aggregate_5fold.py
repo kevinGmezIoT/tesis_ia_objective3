@@ -98,6 +98,20 @@ def extract_per_pid_ap(exp_entry: dict) -> dict[int, tuple[float, int]]:
     return {}
 
 
+def _holm_bonferroni(pvals: list[float]) -> list[float]:
+    m = len(pvals)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(pvals), key=lambda x: x[1])
+    adj = [0.0] * m
+    running = 0.0
+    for rank, (orig_i, p) in enumerate(indexed):
+        val = min(1.0, float(p) * (m - rank))
+        running = max(running, val)
+        adj[orig_i] = running
+    return adj
+
+
 def compute_paired_stats(a_vals: np.ndarray, b_vals: np.ndarray, label_a: str, label_b: str) -> dict | None:
     if len(a_vals) < 2:
         return None
@@ -242,6 +256,49 @@ def main():
                         raise ValueError(f"Duplicate sequence_id {sid_str} across test folds for {m}")
                     oof_query_maps[m][sid_str] = float(ap_val)
 
+        causal_variants = {}
+        causal_oof: dict[str, dict[int, float]] = {}
+        gate_fold_stats = []
+        for f_idx, entry in per_fold_entries:
+            ev = entry["eval"]
+            gs = ev.get("gate_stats")
+            if isinstance(gs, dict) and gs:
+                gate_fold_stats.append({"fold": f_idx, **gs})
+            ca = ev.get("causal_ablation")
+            if isinstance(ca, dict) and ca:
+                for vname, vdata in ca.items():
+                    causal_variants.setdefault(vname, {"mAP_micro": [], "mAP_macro": [], "rank1": [], "ambig_mAP": []})
+                    causal_variants[vname]["mAP_micro"].append(float(vdata["overall"]["mAP"]))
+                    causal_variants[vname]["mAP_macro"].append(float(vdata["overall"]["macro_mAP"]))
+                    causal_variants[vname]["rank1"].append(float(vdata["overall"]["rank1"]))
+                    if isinstance(vdata.get("ambiguous"), dict) and "mAP" in vdata["ambiguous"]:
+                        causal_variants[vname]["ambig_mAP"].append(float(vdata["ambiguous"]["mAP"]))
+                    causal_oof.setdefault(vname, {})
+                    for p_str, ap_val in vdata.get("per_pid_ap", {}).items():
+                        causal_oof[vname][int(p_str)] = float(ap_val)
+
+        causal_summary = {}
+        if causal_variants:
+            causal_summary["variants"] = {
+                vname: {k: mean_std(vals) for k, vals in metrics_d.items()}
+                for vname, metrics_d in causal_variants.items()
+            }
+            causal_paired = []
+            if "full" in causal_oof:
+                for base_v in ("visual_branch_only", "zero_gait", "shuffled_gait"):
+                    if base_v in causal_oof:
+                        cpids = sorted(set(causal_oof["full"].keys()) & set(causal_oof[base_v].keys()))
+                        if len(cpids) >= 2:
+                            st_c = compute_paired_stats(
+                                np.array([causal_oof["full"][p] for p in cpids]),
+                                np.array([causal_oof[base_v][p] for p in cpids]),
+                                "full",
+                                base_v,
+                            )
+                            if st_c:
+                                causal_paired.append(st_c)
+            causal_summary["paired_oof_identity"] = causal_paired
+
         m_summary = {
             "arch": arch_val,
             "backbone": backbone_val,
@@ -267,6 +324,8 @@ def main():
                 "partner_confusion_rate_over_queries": mean_std(amb_conf_rate),
                 "partner_confusion_share_of_errors": mean_std(amb_conf_share),
             },
+            "gate_stats": gate_fold_stats,
+            "causal_ablation": causal_summary,
             "oof_num_pids": len(oof_pid_maps[m]),
             "oof_num_queries": len(oof_query_maps[m]),
         }
@@ -322,6 +381,18 @@ def main():
                 )
                 if res_q:
                     oof_query_tests.append(res_q)
+
+    if oof_pid_tests:
+        pvals_all = [float(t["wilcoxon_pvalue"]) for t in oof_pid_tests if t.get("wilcoxon_pvalue") is not None]
+        if len(pvals_all) == len(oof_pid_tests):
+            adj_all = _holm_bonferroni(pvals_all)
+            for t, hp in zip(oof_pid_tests, adj_all):
+                t["wilcoxon_holm_all"] = hp
+        vs_oe2_idx = [i for i, t in enumerate(oof_pid_tests) if "vs oe2_" in t["comparison"] and t.get("wilcoxon_pvalue") is not None]
+        if vs_oe2_idx:
+            adj_oe2 = _holm_bonferroni([float(oof_pid_tests[i]["wilcoxon_pvalue"]) for i in vs_oe2_idx])
+            for idx_t, hp in zip(vs_oe2_idx, adj_oe2):
+                oof_pid_tests[idx_t]["wilcoxon_holm_vs_oe2"] = hp
 
     os.makedirs(args.exp_root, exist_ok=True)
     summary_payload = {

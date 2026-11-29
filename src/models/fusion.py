@@ -24,7 +24,14 @@ class ConcatMLPFusion(nn.Module):
     fuses L2-normalized delta = L2Norm(MLP([e_visual || e_gait])) with bounded scalar gate <= max_gate.
     """
 
-    def __init__(self, embed_dim: int = 512, hidden_dim: int = 512, dropout: float = 0.2, max_gate: float = 0.5):
+    def __init__(
+        self,
+        embed_dim: int = 512,
+        hidden_dim: int = 512,
+        dropout: float = 0.2,
+        max_gate: float = 0.5,
+        init_gate_logit: float = -2.5,
+    ):
         super().__init__()
         self.embed_dim = int(embed_dim)
         self.max_gate = float(max_gate)
@@ -35,8 +42,8 @@ class ConcatMLPFusion(nn.Module):
             nn.Dropout(p=dropout),
             nn.Linear(hidden_dim, embed_dim),
         )
-        # Starts around max_gate * sigmoid(-2.5) ~= 0.038 so Epoch-0 matches OE2 ViT calibration
-        self.alpha_logit = nn.Parameter(torch.tensor(-2.5))
+        # Starts around max_gate * sigmoid(init_gate_logit) so Epoch-0 preserves OE2 calibration
+        self.alpha_logit = nn.Parameter(torch.tensor(float(init_gate_logit)))
 
     def forward(self, e_visual: torch.Tensor, e_gait: torch.Tensor, **kwargs):
         delta = self.mlp(torch.cat([e_visual, e_gait], dim=-1))
@@ -63,6 +70,7 @@ class CrossAttentionGatedFusion(nn.Module):
         num_g_tokens: int = 31,
         dropout: float = 0.15,
         max_gate: float = 0.5,
+        init_gate_logit: float = -2.5,
     ):
         super().__init__()
         self.embed_dim = int(embed_dim)
@@ -114,8 +122,8 @@ class CrossAttentionGatedFusion(nn.Module):
             nn.GELU(),
             nn.Linear(128, embed_dim),
         )
-        # Starts around max_gate * sigmoid(-2.5) ~= 0.038 so Epoch-0 matches OE2 ViT calibration
-        nn.init.constant_(self.gate_net[-1].bias, -2.5)
+        # Starts around max_gate * sigmoid(init_gate_logit) so Epoch-0 preserves OE2 calibration
+        nn.init.constant_(self.gate_net[-1].bias, float(init_gate_logit))
 
     def _align_pos(self, pos: torch.Tensor, target_len: int) -> torch.Tensor:
         if pos.size(1) == target_len:
@@ -173,6 +181,7 @@ class MultimodalTeacher(nn.Module):
         dropout: float = 0.15,
         max_gate: float = 0.5,
         cosine_scale: float = 16.0,
+        init_gate_logit: float = -2.5,
     ):
         super().__init__()
         if fusion_type not in ("concat_mlp", "cross_attention"):
@@ -197,6 +206,7 @@ class MultimodalTeacher(nn.Module):
                 hidden_dim=embed_dim,
                 dropout=dropout,
                 max_gate=max_gate,
+                init_gate_logit=init_gate_logit,
             )
         else:
             self.fusion = CrossAttentionGatedFusion(
@@ -205,6 +215,7 @@ class MultimodalTeacher(nn.Module):
                 num_heads=4,
                 dropout=dropout,
                 max_gate=max_gate,
+                init_gate_logit=init_gate_logit,
             )
 
         if self.num_classes > 0:
@@ -219,7 +230,7 @@ class MultimodalTeacher(nn.Module):
         self.train_stage = "fusion_only"
 
     def set_train_stage(self, stage: str):
-        if stage not in ("fusion_only", "joint_partial", "frozen"):
+        if stage not in ("fusion_only", "joint_gait_only", "joint_partial", "frozen"):
             raise ValueError(f"Unknown train_stage: {stage}")
         self.train_stage = stage
 
@@ -236,6 +247,9 @@ class MultimodalTeacher(nn.Module):
         if stage == "fusion_only":
             self.visual_branch.set_freeze_stage("frozen")
             self.gait_branch.set_freeze_stage("frozen")
+        elif stage == "joint_gait_only":
+            self.visual_branch.set_freeze_stage("frozen")
+            self.gait_branch.set_freeze_stage("partial")
         elif stage == "joint_partial":
             self.visual_branch.set_freeze_stage("partial")
             self.gait_branch.set_freeze_stage("partial")
@@ -245,32 +259,42 @@ class MultimodalTeacher(nn.Module):
         if mode and self.train_stage == "fusion_only":
             self.visual_branch.eval()
             self.gait_branch.eval()
+        elif mode and self.train_stage == "joint_gait_only":
+            self.visual_branch.eval()
         return self
 
-    def get_param_groups(self, fusion_lr: float, backbone_lr: float):
+    def get_param_groups(self, fusion_lr: float, backbone_lr: float, freeze_visual: bool = False):
         fusion_mods = [self.fusion]
         for mod in (self.classifier, self.aux_cross_classifier, self.aux_gait_classifier):
             if mod is not None:
                 fusion_mods.append(mod)
 
         fusion_params = [p for mod in fusion_mods for p in mod.parameters()]
+        backbone_branches = (self.gait_branch,) if freeze_visual else (self.visual_branch, self.gait_branch)
         backbone_params = []
-        for branch in (self.visual_branch, self.gait_branch):
+        for branch in backbone_branches:
             for name, p in branch.named_parameters():
                 if name.endswith("bottleneck.bias") or name.endswith("bn_global.bias") or name.endswith("bn_parts.bias"):
                     continue
                 backbone_params.append(p)
 
-        return [
-            {"params": backbone_params, "lr": backbone_lr, "lr_scale": backbone_lr / max(fusion_lr, 1e-12)},
-            {"params": fusion_params, "lr": fusion_lr, "lr_scale": 1.0},
-        ]
+        groups = [{"params": fusion_params, "lr": fusion_lr, "lr_scale": 1.0}]
+        if backbone_params:
+            groups.insert(
+                0,
+                {"params": backbone_params, "lr": backbone_lr, "lr_scale": backbone_lr / max(fusion_lr, 1e-12)},
+            )
+        return groups
 
     def forward(self, rgb_seq: torch.Tensor, sil_seq: torch.Tensor, return_all: bool = False):
         if self.train_stage == "fusion_only":
             with torch.no_grad():
                 vis_out = self.visual_branch.forward_sequence(rgb_seq)
                 gait_out = self.gait_branch(sil_seq, return_all=True)
+        elif self.train_stage == "joint_gait_only":
+            with torch.no_grad():
+                vis_out = self.visual_branch.forward_sequence(rgb_seq)
+            gait_out = self.gait_branch(sil_seq, return_all=True)
         else:
             vis_out = self.visual_branch.forward_sequence(rgb_seq)
             gait_out = self.gait_branch(sil_seq, return_all=True)

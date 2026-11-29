@@ -101,7 +101,7 @@ def extract_oe2_fold_embeddings(
 
 def evaluate_tracklet_fold(
     npz_path: Path,
-    sid_to_trk: dict[str, tuple[str, int, int]],
+    sid_to_trk: dict[str, tuple[str, int, int]] | None,
     amb_pairs_df: pd.DataFrame | None,
 ) -> dict:
     arr = np.load(npz_path)
@@ -109,14 +109,20 @@ def evaluate_tracklet_fold(
     pids = arr["person_id"]
     cams = arr["cam_id"]
     sids = arr["sequence_id"]
+    has_trk_col = "tracklet_key" in arr and all(str(x) != "" for x in arr["tracklet_key"])
 
     by_trk = defaultdict(list)
-    for i, sid in enumerate(sids):
-        sid_s = str(sid)
-        if sid_s not in sid_to_trk:
-            raise KeyError(f"sequence_id '{sid_s}' missing in fold CSV.")
-        trk_key, pid_csv, cam_csv = sid_to_trk[sid_s]
-        by_trk[trk_key].append((embs[i], int(pids[i]), int(cams[i]), pid_csv, cam_csv))
+    if has_trk_col:
+        tkeys = arr["tracklet_key"]
+        for i in range(len(pids)):
+            by_trk[str(tkeys[i])].append((embs[i], int(pids[i]), int(cams[i]), int(pids[i]), int(cams[i])))
+    else:
+        for i, sid in enumerate(sids):
+            sid_s = str(sid)
+            if sid_to_trk is None or sid_s not in sid_to_trk:
+                raise KeyError(f"sequence_id '{sid_s}' missing in fold CSV and no 'tracklet_key' in {npz_path}.")
+            trk_key, pid_csv, cam_csv = sid_to_trk[sid_s]
+            by_trk[trk_key].append((embs[i], int(pids[i]), int(cams[i]), pid_csv, cam_csv))
 
     trk_keys, t_embs, t_pids, t_cams = [], [], [], []
     cycle_counts = []

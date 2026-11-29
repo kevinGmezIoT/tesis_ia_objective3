@@ -9,22 +9,26 @@ import sys
 MODEL_REGISTRY = {
     "gaitgl_scratch": {
         "kind": "gaitgl",
-        "config": "src/configs/gaitgl_sgreid_scratch.yaml",
+        "config_cycle": "src/configs/gaitgl_sgreid_scratch.yaml",
+        "config_contiguous": "src/configs/gaitgl_sgreid_scratch_contiguous.yaml",
         "exp_name": "gaitgl_sgreid_scratch",
     },
     "gaitgl_gait3d_ft": {
         "kind": "gaitgl",
-        "config": "src/configs/gaitgl_sgreid_ft.yaml",
+        "config_cycle": "src/configs/gaitgl_sgreid_ft.yaml",
+        "config_contiguous": "src/configs/gaitgl_sgreid_ft_contiguous.yaml",
         "exp_name": "gaitgl_gait3d_ft_sgreid",
     },
     "fusion_concat_mlp": {
         "kind": "multimodal",
-        "config": "src/configs/multimodal_concat_mlp.yaml",
+        "config_cycle": "src/configs/multimodal_concat_mlp.yaml",
+        "config_contiguous": "src/configs/multimodal_concat_mlp_contiguous.yaml",
         "exp_name": "multimodal_concat_mlp_sgreid",
     },
     "fusion_cross_attn": {
         "kind": "multimodal",
-        "config": "src/configs/multimodal_cross_attn.yaml",
+        "config_cycle": "src/configs/multimodal_cross_attn.yaml",
+        "config_contiguous": "src/configs/multimodal_cross_attn_contiguous.yaml",
         "exp_name": "multimodal_cross_attn_sgreid",
     },
 }
@@ -66,10 +70,17 @@ def select_best_gait_ckpt(fold_out_root: Path, gait_source: str) -> Path:
 
 def main():
     parser = argparse.ArgumentParser(description="Run 5-fold open-set OE3 experiments (GaitGL + Multimodal Teacher).")
+    parser.add_argument(
+        "--profile",
+        type=str,
+        default="cycle",
+        choices=["cycle", "contiguous"],
+        help="Execution profile: 'cycle' (original 16f clips) or 'contiguous' (consecutive runs T=30 train / full eval + frozen ViT).",
+    )
     parser.add_argument("--data-root", type=str, default="D:/tesis_dev/result1/dataset/output")
     parser.add_argument("--sil-cache-dir", type=str, default="processed/silhouettes_64x44")
     parser.add_argument("--splits-dir", type=str, default="processed/splits_5fold")
-    parser.add_argument("--output-root", type=str, default="outputs/oe3_sgreid_5fold")
+    parser.add_argument("--output-root", type=str, default=None)
     parser.add_argument(
         "--oe2-root",
         type=str,
@@ -108,9 +119,11 @@ def main():
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent
+    default_out = "outputs/oe3_contiguous_5fold" if args.profile == "contiguous" else "outputs/oe3_sgreid_5fold"
+    raw_out = args.output_root or default_out
     splits_dir = Path(args.splits_dir) if Path(args.splits_dir).is_absolute() else repo_root / args.splits_dir
     sil_cache_dir = Path(args.sil_cache_dir) if Path(args.sil_cache_dir).is_absolute() else repo_root / args.sil_cache_dir
-    output_root = Path(args.output_root) if Path(args.output_root).is_absolute() else repo_root / args.output_root
+    output_root = Path(raw_out) if Path(raw_out).is_absolute() else repo_root / raw_out
     gait3d_ckpt = Path(args.gait3d_ckpt) if Path(args.gait3d_ckpt).is_absolute() else repo_root / args.gait3d_ckpt
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -120,8 +133,8 @@ def main():
     py = sys.executable
 
     need_fusion = any(MODEL_REGISTRY[m]["kind"] == "multimodal" for m in args.models)
-    if need_fusion and not args.eval_only and not args.oe2_root:
-        raise ValueError("--oe2-root is required when running multimodal fusion models.")
+    if (need_fusion or args.profile == "contiguous") and not args.eval_only and not args.oe2_root:
+        raise ValueError("--oe2-root is required when running multimodal fusion models or --profile contiguous.")
 
     # Step 1: Ensure 64x44 aligned silhouette cache exists
     if not args.skip_cache and not (sil_cache_dir / "alignment_summary.json").is_file():
@@ -180,10 +193,52 @@ def main():
 
         fold_out_root = output_root / f"fold_{k}"
         fold_out_root.mkdir(parents=True, exist_ok=True)
-        print(f"\n==================== OE3 FOLD {k} ====================")
+        print(f"\n==================== OE3 FOLD {k} ({args.profile}) ====================")
 
+        if args.profile == "contiguous" and args.oe2_root:
+            oe2_exp = f"oe2_{args.oe2_exp_name}"
+            oe2_out_dir = fold_out_root / oe2_exp
+            oe2_eval_json = oe2_out_dir / "categorized_eval_oe2_visual.json"
+            if not oe2_eval_json.is_file() or args.force:
+                oe2_ckpt = Path(args.oe2_root) / f"fold_{k}" / args.oe2_exp_name / "checkpoints" / "best.pth"
+                if not oe2_ckpt.is_file():
+                    raise FileNotFoundError(f"[Fold {k}] Missing OE2 checkpoint: {oe2_ckpt}")
+                oe2_cmd = [
+                    py,
+                    "src/evaluate_oe3.py",
+                    "--config",
+                    "src/configs/multimodal_cross_attn_contiguous.yaml",
+                    "--checkpoint",
+                    str(oe2_ckpt),
+                    "--mode",
+                    "oe2_visual",
+                    "--input-csv",
+                    str(fold_csv),
+                    "--data-root",
+                    args.data_root,
+                    "--sil-cache-dir",
+                    str(sil_cache_dir),
+                    "--exp-name",
+                    oe2_exp,
+                    "--split",
+                    "test",
+                    "--output-dir",
+                    str(oe2_out_dir),
+                    "--grouping-mode",
+                    "contiguous_run",
+                    "--eval-full-run",
+                    "--sequence-len",
+                    "30",
+                    "--rgb-sequence-len",
+                    "16",
+                    "--save-embeddings",
+                ]
+                run_cmd(oe2_cmd, env=env, cwd=repo_root)
+
+        cfg_key = "config_contiguous" if args.profile == "contiguous" else "config_cycle"
         for m_key in ordered_models:
             spec = MODEL_REGISTRY[m_key]
+            spec_config = spec[cfg_key]
             kind = spec["kind"]
             exp_name = spec["exp_name"]
             exp_dir = fold_out_root / exp_name
@@ -202,7 +257,7 @@ def main():
                         py,
                         "src/train_gaitgl.py",
                         "--config",
-                        spec["config"],
+                        spec_config,
                         "--index-csv",
                         str(fold_csv),
                         "--data-root",
@@ -230,7 +285,7 @@ def main():
                         py,
                         "src/train_multimodal.py",
                         "--config",
-                        spec["config"],
+                        spec_config,
                         "--index-csv",
                         str(fold_csv),
                         "--data-root",
@@ -259,7 +314,7 @@ def main():
                 py,
                 "src/evaluate_oe3.py",
                 "--config",
-                spec["config"],
+                spec_config,
                 "--checkpoint",
                 str(ckpt_path),
                 "--mode",
@@ -277,14 +332,29 @@ def main():
                 "--output-dir",
                 str(exp_dir),
             ]
-            if args.save_embeddings:
+            if args.save_embeddings or args.profile == "contiguous":
                 eval_cmd.append("--save-embeddings")
+            if args.profile == "contiguous" and kind == "multimodal":
+                eval_cmd.append("--run-causal-ablation")
             run_cmd(eval_cmd, env=env, cwd=repo_root)
 
     agg_cmd = [py, "src/aggregate_5fold.py", "--exp-root", str(output_root)]
-    if args.oe2_root:
+    if args.oe2_root and args.profile != "contiguous":
         agg_cmd.extend(["--oe2-root", args.oe2_root, "--oe2-baseline-key", args.oe2_exp_name])
     run_cmd(agg_cmd, env=env, cwd=repo_root)
+
+    if args.profile == "contiguous":
+        trk_cmd = [
+            py,
+            "src/evaluate_tracklet_5fold.py",
+            "--exp-root",
+            str(output_root),
+            "--splits-dir",
+            str(splits_dir),
+            "--oe2-exp-name",
+            args.oe2_exp_name,
+        ]
+        run_cmd(trk_cmd, env=env, cwd=repo_root)
 
 
 if __name__ == "__main__":

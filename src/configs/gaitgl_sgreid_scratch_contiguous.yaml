@@ -1,0 +1,47 @@
+experiment:
+  name: gaitgl_sgreid_scratch
+  output_root: outputs/oe3_contiguous_5fold
+  seed: 42
+
+data:
+  root: D:/tesis_dev/result1/dataset/output
+  sil_cache_dir: processed/silhouettes_64x44
+  index_csv: processed/splits_5fold/fold_0.csv
+  grouping_mode: contiguous_run
+  max_frame_gap: 1
+  sequence_len: 30
+  eval_full_run: true
+  max_eval_frames: 180
+  num_workers: 4
+  max_instances_per_pid: 32
+  exclude_unreliable_train: true
+
+model:
+  part_dim: 256
+  embed_dim: 512
+  use_bn3d: true
+  dropout: 0.15
+  pretrained_ckpt: null
+
+train:
+  epochs: 40
+  val_freq: 1
+  warmup_epochs: 3
+  batch:
+    P: 8
+    K: 4
+  optimizer:
+    lr: 0.0008
+    weight_decay: 0.001
+    backbone_lr_mult: 1.0
+  progressive_finetune:
+    enabled: false
+
+loss:
+  ce:
+    label_smoothing: 0.1
+  triplet:
+    margin: 0.2
+  part_ce_weight: 0.5
+  part_tri_weight: 0.5
+  global_tri_weight: 1.0

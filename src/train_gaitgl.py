@@ -123,6 +123,11 @@ def main():
     set_seed(seed)
     device = resolve_device(args.device)
 
+    grouping_mode = str(cfg["data"].get("grouping_mode", "cycle"))
+    max_frame_gap = int(cfg["data"].get("max_frame_gap", 1))
+    eval_full_run = bool(cfg["data"].get("eval_full_run", False))
+    max_eval_frames = int(cfg["data"].get("max_eval_frames", 180))
+
     train_ds = SGREIDGaitDataset(
         index_csv=cfg["data"]["index_csv"],
         data_root=cfg["data"]["root"],
@@ -132,6 +137,10 @@ def main():
         is_train=True,
         exclude_unreliable=bool(cfg["data"].get("exclude_unreliable_train", True)),
         return_metadata=False,
+        grouping_mode=grouping_mode,
+        max_frame_gap=max_frame_gap,
+        eval_full_run=False,
+        max_eval_frames=max_eval_frames,
     )
     val_ds = SGREIDGaitDataset(
         index_csv=cfg["data"]["index_csv"],
@@ -142,12 +151,19 @@ def main():
         is_train=False,
         exclude_unreliable=False,
         return_metadata=True,
+        grouping_mode=grouping_mode,
+        max_frame_gap=max_frame_gap,
+        eval_full_run=eval_full_run,
+        max_eval_frames=max_eval_frames,
     )
 
     overlap = set(train_ds.pids) & set(val_ds.pids)
     if overlap:
         raise RuntimeError(f"Open-set violation: train and val overlap on PIDs {sorted(overlap)}")
-    print(f"Open-set verified: train={len(train_ds)} ({train_ds.num_classes} IDs), val={len(val_ds)} ({val_ds.num_classes} IDs)")
+    print(
+        f"Open-set verified [{grouping_mode}]: train={len(train_ds)} ({train_ds.num_classes} IDs), "
+        f"val={len(val_ds)} ({val_ds.num_classes} IDs)"
+    )
 
     p_val = int(cfg["train"]["batch"]["P"])
     k_val = int(cfg["train"]["batch"]["K"])
@@ -164,7 +180,8 @@ def main():
         persistent_workers=(num_workers > 0),
         drop_last=True,
     )
-    val_loader = DataLoader(val_ds, batch_size=max(32, batch_size), shuffle=False, num_workers=num_workers)
+    val_bs = 1 if eval_full_run else max(32, batch_size)
+    val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, num_workers=num_workers)
 
     model = GaitGLNet(
         part_dim=int(cfg["model"].get("part_dim", 256)),
@@ -312,6 +329,10 @@ def main():
             "num_classes": train_ds.num_classes,
             "embed_dim": int(cfg["model"]["embed_dim"]),
             "part_dim": int(cfg["model"].get("part_dim", 256)),
+            "grouping_mode": grouping_mode,
+            "max_frame_gap": max_frame_gap,
+            "eval_full_run": eval_full_run,
+            "max_eval_frames": max_eval_frames,
         }
         torch.save(payload, os.path.join(ckpt_dir, "last.pth"))
         if run_val and val_metrics["mAP"] > best_map:
