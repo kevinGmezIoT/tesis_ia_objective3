@@ -266,8 +266,12 @@ def main():
         f"oe2_{args.oe2_exp_name}",
         "gaitgl_sgreid_scratch",
         "gaitgl_gait3d_ft_sgreid",
+        "deepgaitv2_sgreid_scratch",
+        "deepgaitv2_gait3d_ft_sgreid",
         "multimodal_concat_mlp_sgreid",
         "multimodal_cross_attn_sgreid",
+        "multimodal_concat_mlp_deepgaitv2",
+        "multimodal_cross_attn_deepgaitv2",
     ]
 
     found_models = set()

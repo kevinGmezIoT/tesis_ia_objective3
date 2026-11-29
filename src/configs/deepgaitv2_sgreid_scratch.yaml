@@ -1,0 +1,48 @@
+experiment:
+  name: deepgaitv2_sgreid_scratch
+  output_root: outputs/oe3_deepgaitv2_5fold
+  seed: 42
+
+data:
+  root: D:/tesis_dev/result1/dataset/output
+  sil_cache_dir: processed/silhouettes_64x44
+  index_csv: processed/splits_5fold/fold_0.csv
+  grouping_mode: cycle
+  sequence_len: 16
+  num_workers: 4
+  max_instances_per_pid: 32
+  exclude_unreliable_train: true
+
+model:
+  gait_arch: deepgaitv2_p3d
+  layers: [1, 4, 4, 1]
+  channels: [64, 128, 256, 512]
+  part_dim: 256
+  embed_dim: 512
+  cosine_scale: 16.0
+  dropout: 0.15
+  pretrained_ckpt: null
+
+train:
+  epochs: 40
+  val_freq: 1
+  warmup_epochs: 3
+  batch:
+    P: 8
+    K: 4
+  optimizer:
+    type: adamw
+    lr: 0.0008
+    weight_decay: 0.001
+    backbone_lr_mult: 1.0
+  progressive_finetune:
+    enabled: false
+
+loss:
+  ce:
+    label_smoothing: 0.1
+  triplet:
+    margin: 0.2
+  part_ce_weight: 1.0
+  part_tri_weight: 1.0
+  global_tri_weight: 1.0

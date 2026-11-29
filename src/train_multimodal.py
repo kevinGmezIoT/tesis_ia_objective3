@@ -19,7 +19,7 @@ from data.multimodal_dataset import MultimodalSGREIDDataset
 from data.sampler import BalancedPKSampler, HardVisualPKSampler
 from losses.reid_losses import BatchHardTripletLoss, CrossEntropyLabelSmooth
 from models.fusion import MultimodalTeacher
-from models.gaitgl import GaitGLNet
+from models.gait_factory import build_gait_model
 from models.visual_adapter import ViTVisualAdapter
 from utils.amp_compat import amp_autocast, get_device_label, make_grad_scaler, resolve_device
 from utils.reid_metrics import calculate_inter_intra_ratio, calculate_reid_metrics, parse_cam_ids
@@ -233,12 +233,23 @@ def main():
     val_bs = 1 if eval_full_run else max(16, batch_size)
     val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, num_workers=num_workers)
 
-    gait_branch = GaitGLNet(
+    gait_ckpt_meta = torch.load(args.gait_ckpt, map_location="cpu", weights_only=False)
+    gait_arch = str(gait_ckpt_meta.get("gait_arch", cfg["model"].get("gait_arch", "gaitgl")))
+    gait_layers = tuple(gait_ckpt_meta.get("layers", cfg["model"].get("gait_layers", [1, 4, 4, 1])))
+    gait_channels = tuple(gait_ckpt_meta.get("channels", cfg["model"].get("gait_channels", [64, 128, 256, 512])))
+    gait_cosine_scale = float(gait_ckpt_meta.get("cosine_scale", cfg["model"].get("gait_cosine_scale", 16.0)))
+    del gait_ckpt_meta
+
+    gait_branch = build_gait_model(
+        gait_arch=gait_arch,
         part_dim=int(cfg["model"].get("gait_part_dim", 256)),
         embed_dim=int(cfg["model"]["embed_dim"]),
         num_classes=0,
         use_bn3d=bool(cfg["model"].get("gait_use_bn3d", True)),
         dropout=float(cfg["model"].get("gait_dropout", 0.1)),
+        layers=gait_layers,
+        channels=gait_channels,
+        cosine_scale=gait_cosine_scale,
     )
     gait_branch.load_pretrained_weights(args.gait_ckpt, map_location="cpu")
 
@@ -407,6 +418,10 @@ def main():
             "vit_backbone": cfg["model"]["vit_backbone"],
             "embed_dim": int(cfg["model"]["embed_dim"]),
             "gait_part_dim": int(cfg["model"].get("gait_part_dim", 256)),
+            "gait_arch": gait_arch,
+            "gait_layers": list(gait_layers),
+            "gait_channels": list(gait_channels),
+            "gait_cosine_scale": gait_cosine_scale,
             "max_gate": float(cfg["model"].get("max_gate", 0.5)),
             "cosine_scale": float(cfg["model"].get("cosine_scale", 16.0)),
             "init_gate_logit": init_gate_logit,

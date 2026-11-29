@@ -15,7 +15,7 @@ import yaml
 from data.gait_dataset import SGREIDGaitDataset, normalize_sgreid_dataframe
 from data.multimodal_dataset import MultimodalSGREIDDataset
 from models.fusion import MultimodalTeacher
-from models.gaitgl import GaitGLNet
+from models.gait_factory import build_gait_model
 from models.visual_adapter import ViTVisualAdapter
 from utils.amp_compat import resolve_device
 from utils.reid_metrics import calculate_inter_intra_ratio, calculate_reid_metrics, parse_cam_ids
@@ -173,16 +173,21 @@ def main():
             eval_full_run=eval_full_run,
             max_eval_frames=max_eval_frames,
         )
-        model = GaitGLNet(
+        gait_arch = str(ckpt.get("gait_arch", cfg["model"].get("gait_arch", "gaitgl")))
+        model = build_gait_model(
+            gait_arch=gait_arch,
             part_dim=int(ckpt.get("part_dim", cfg["model"].get("part_dim", 256))),
             embed_dim=int(ckpt.get("embed_dim", cfg["model"].get("embed_dim", 512))),
             num_classes=int(ckpt.get("num_classes", 0)),
             use_bn3d=bool(cfg["model"].get("use_bn3d", True)),
             dropout=float(cfg["model"].get("dropout", 0.1)),
+            layers=tuple(ckpt.get("layers", cfg["model"].get("layers", [1, 4, 4, 1]))),
+            channels=tuple(ckpt.get("channels", cfg["model"].get("channels", [64, 128, 256, 512]))),
+            cosine_scale=float(ckpt.get("cosine_scale", cfg["model"].get("cosine_scale", 16.0))),
         )
         model.load_state_dict(state_dict, strict=True)
-        arch_label = "gaitgl"
-        backbone_label = f"GaitGL_C3D_VGG ({grouping_mode})"
+        arch_label = gait_arch
+        backbone_label = f"{'DeepGaitV2_P3D' if 'deepgait' in gait_arch else 'GaitGL_C3D_VGG'} ({grouping_mode})"
     elif args.mode == "oe2_visual":
         test_ds = MultimodalSGREIDDataset(
             index_csv=index_csv,
@@ -245,12 +250,17 @@ def main():
             dropout=float(cfg["model"].get("vit_dropout", 0.1)),
             img_size=tuple(cfg["data"].get("image_size", [256, 128])),
         )
-        gait_branch = GaitGLNet(
+        gait_arch = str(ckpt.get("gait_arch", cfg["model"].get("gait_arch", "gaitgl")))
+        gait_branch = build_gait_model(
+            gait_arch=gait_arch,
             part_dim=gait_part_dim,
             embed_dim=embed_dim,
             num_classes=0,
             use_bn3d=bool(cfg["model"].get("gait_use_bn3d", True)),
             dropout=float(cfg["model"].get("gait_dropout", 0.1)),
+            layers=tuple(ckpt.get("gait_layers", cfg["model"].get("gait_layers", [1, 4, 4, 1]))),
+            channels=tuple(ckpt.get("gait_channels", cfg["model"].get("gait_channels", [64, 128, 256, 512]))),
+            cosine_scale=float(ckpt.get("gait_cosine_scale", cfg["model"].get("gait_cosine_scale", 16.0))),
         )
         model = MultimodalTeacher(
             visual_branch=visual_branch,
@@ -267,7 +277,8 @@ def main():
         )
         model.load_state_dict(state_dict, strict=True)
         arch_label = f"multimodal_{fusion_type}"
-        backbone_label = f"{vit_backbone}+GaitGL ({fusion_type}, {grouping_mode})"
+        gait_tag = "DeepGaitV2-P3D" if "deepgait" in gait_arch else "GaitGL"
+        backbone_label = f"{vit_backbone}+{gait_tag} ({fusion_type}, {grouping_mode})"
 
     model = model.to(device)
     model.eval()

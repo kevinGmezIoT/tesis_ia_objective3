@@ -213,6 +213,7 @@ class MultimodalTeacher(nn.Module):
                 embed_dim=embed_dim,
                 gait_part_dim=gait_branch.part_dim,
                 num_heads=4,
+                num_g_tokens=int(getattr(gait_branch, "total_bins", 31)),
                 dropout=dropout,
                 max_gate=max_gate,
                 init_gate_logit=init_gate_logit,

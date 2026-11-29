@@ -168,7 +168,7 @@ def main():
             return (0, ml)
         if "scratch" in ml:
             return (1, ml)
-        if "gait3d" in ml or "gaitgl" in ml and "fusion" not in ml and "multimodal" not in ml:
+        if ("gait3d" in ml or "gaitgl" in ml or "deepgait" in ml) and "fusion" not in ml and "multimodal" not in ml:
             return (2, ml)
         if "concat" in ml:
             return (3, ml)

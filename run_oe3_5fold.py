@@ -11,27 +11,41 @@ MODEL_REGISTRY = {
         "kind": "gaitgl",
         "config_cycle": "src/configs/gaitgl_sgreid_scratch.yaml",
         "config_contiguous": "src/configs/gaitgl_sgreid_scratch_contiguous.yaml",
+        "config_deepgaitv2": "src/configs/deepgaitv2_sgreid_scratch.yaml",
         "exp_name": "gaitgl_sgreid_scratch",
+        "exp_name_deepgaitv2": "deepgaitv2_sgreid_scratch",
     },
     "gaitgl_gait3d_ft": {
         "kind": "gaitgl",
         "config_cycle": "src/configs/gaitgl_sgreid_ft.yaml",
         "config_contiguous": "src/configs/gaitgl_sgreid_ft_contiguous.yaml",
+        "config_deepgaitv2": "src/configs/deepgaitv2_sgreid_ft.yaml",
         "exp_name": "gaitgl_gait3d_ft_sgreid",
+        "exp_name_deepgaitv2": "deepgaitv2_gait3d_ft_sgreid",
     },
     "fusion_concat_mlp": {
         "kind": "multimodal",
         "config_cycle": "src/configs/multimodal_concat_mlp.yaml",
         "config_contiguous": "src/configs/multimodal_concat_mlp_contiguous.yaml",
+        "config_deepgaitv2": "src/configs/multimodal_concat_mlp_deepgaitv2.yaml",
         "exp_name": "multimodal_concat_mlp_sgreid",
+        "exp_name_deepgaitv2": "multimodal_concat_mlp_deepgaitv2",
     },
     "fusion_cross_attn": {
         "kind": "multimodal",
         "config_cycle": "src/configs/multimodal_cross_attn.yaml",
         "config_contiguous": "src/configs/multimodal_cross_attn_contiguous.yaml",
+        "config_deepgaitv2": "src/configs/multimodal_cross_attn_deepgaitv2.yaml",
         "exp_name": "multimodal_cross_attn_sgreid",
+        "exp_name_deepgaitv2": "multimodal_cross_attn_deepgaitv2",
     },
 }
+
+
+def resolve_exp_name(spec: dict, profile: str) -> str:
+    if profile == "deepgaitv2" and "exp_name_deepgaitv2" in spec:
+        return spec["exp_name_deepgaitv2"]
+    return spec["exp_name"]
 
 
 def run_cmd(cmd: list[str], env: dict[str, str], cwd: Path):
@@ -39,7 +53,7 @@ def run_cmd(cmd: list[str], env: dict[str, str], cwd: Path):
     subprocess.run(cmd, env=env, cwd=str(cwd), check=True)
 
 
-def select_best_gait_ckpt(fold_out_root: Path, gait_source: str) -> Path:
+def select_best_gait_ckpt(fold_out_root: Path, gait_source: str, profile: str = "cycle") -> Path:
     candidates = (
         ["gaitgl_gait3d_ft", "gaitgl_scratch"]
         if gait_source == "auto"
@@ -48,7 +62,7 @@ def select_best_gait_ckpt(fold_out_root: Path, gait_source: str) -> Path:
     best_ckpt = None
     best_val_map = -1.0
     for key in candidates:
-        exp_dir = fold_out_root / MODEL_REGISTRY[key]["exp_name"]
+        exp_dir = fold_out_root / resolve_exp_name(MODEL_REGISTRY[key], profile)
         ckpt = exp_dir / "checkpoints" / "best.pth"
         meta = exp_dir / "run_metadata.json"
         if not ckpt.is_file():
@@ -62,9 +76,9 @@ def select_best_gait_ckpt(fold_out_root: Path, gait_source: str) -> Path:
             best_val_map = val_map
     if best_ckpt is None:
         raise FileNotFoundError(
-            f"No GaitGL best.pth checkpoint found in {fold_out_root} for gait_source='{gait_source}'"
+            f"No gait best.pth checkpoint found in {fold_out_root} for gait_source='{gait_source}' (profile={profile})"
         )
-    print(f"[Fusion dependency] Selected GaitGL checkpoint: {best_ckpt} (val_mAP={best_val_map:.4f})")
+    print(f"[Fusion dependency] Selected gait checkpoint: {best_ckpt} (val_mAP={best_val_map:.4f})")
     return best_ckpt
 
 
@@ -74,8 +88,11 @@ def main():
         "--profile",
         type=str,
         default="cycle",
-        choices=["cycle", "contiguous"],
-        help="Execution profile: 'cycle' (original 16f clips) or 'contiguous' (consecutive runs T=30 train / full eval + frozen ViT).",
+        choices=["cycle", "contiguous", "deepgaitv2"],
+        help=(
+            "Execution profile: 'cycle' (original 16f GaitGL), 'contiguous' (consecutive runs GaitGL + frozen ViT), "
+            "or 'deepgaitv2' (OpenGait DeepGaitV2-P3D on 16f clips + tracklets + frozen ViT + causal ablation)."
+        ),
     )
     parser.add_argument("--data-root", type=str, default="D:/tesis_dev/result1/dataset/output")
     parser.add_argument("--sil-cache-dir", type=str, default="processed/silhouettes_64x44")
@@ -93,7 +110,7 @@ def main():
     parser.add_argument(
         "--gait3d-ckpt",
         type=str,
-        default="outputs/gait3d_pretrain/gaitgl_gait3d_512/checkpoints/best.pth",
+        default=None,
     )
     parser.add_argument("--folds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
     parser.add_argument(
@@ -119,12 +136,22 @@ def main():
     args = parser.parse_args()
 
     repo_root = Path(__file__).resolve().parent
-    default_out = "outputs/oe3_contiguous_5fold" if args.profile == "contiguous" else "outputs/oe3_sgreid_5fold"
-    raw_out = args.output_root or default_out
+    default_out_map = {
+        "cycle": "outputs/oe3_sgreid_5fold",
+        "contiguous": "outputs/oe3_contiguous_5fold",
+        "deepgaitv2": "outputs/oe3_deepgaitv2_5fold",
+    }
+    default_g3d_map = {
+        "cycle": "outputs/gait3d_pretrain/gaitgl_gait3d_512/checkpoints/best.pth",
+        "contiguous": "outputs/gait3d_pretrain/gaitgl_gait3d_512/checkpoints/best.pth",
+        "deepgaitv2": "outputs/gait3d_pretrain/deepgaitv2_p3d_gait3d_512/checkpoints/best.pth",
+    }
+    raw_out = args.output_root or default_out_map[args.profile]
+    raw_g3d = args.gait3d_ckpt or default_g3d_map[args.profile]
     splits_dir = Path(args.splits_dir) if Path(args.splits_dir).is_absolute() else repo_root / args.splits_dir
     sil_cache_dir = Path(args.sil_cache_dir) if Path(args.sil_cache_dir).is_absolute() else repo_root / args.sil_cache_dir
     output_root = Path(raw_out) if Path(raw_out).is_absolute() else repo_root / raw_out
-    gait3d_ckpt = Path(args.gait3d_ckpt) if Path(args.gait3d_ckpt).is_absolute() else repo_root / args.gait3d_ckpt
+    gait3d_ckpt = Path(raw_g3d) if Path(raw_g3d).is_absolute() else repo_root / raw_g3d
     output_root.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
@@ -133,8 +160,8 @@ def main():
     py = sys.executable
 
     need_fusion = any(MODEL_REGISTRY[m]["kind"] == "multimodal" for m in args.models)
-    if (need_fusion or args.profile == "contiguous") and not args.eval_only and not args.oe2_root:
-        raise ValueError("--oe2-root is required when running multimodal fusion models or --profile contiguous.")
+    if (need_fusion or args.profile in ("contiguous", "deepgaitv2")) and not args.eval_only and not args.oe2_root:
+        raise ValueError("--oe2-root is required when running multimodal fusion models or --profile contiguous/deepgaitv2.")
 
     # Step 1: Ensure 64x44 aligned silhouette cache exists
     if not args.skip_cache and not (sil_cache_dir / "alignment_summary.json").is_file():
@@ -159,13 +186,18 @@ def main():
         if not args.gait3d_pkl_dir or not args.gait3d_json:
             raise FileNotFoundError(
                 f"Gait3D checkpoint not found at {gait3d_ckpt}. Provide --gait3d-pkl-dir and --gait3d-json "
-                "to pretrain GaitGL on Gait3D first."
+                "to pretrain on Gait3D first."
             )
+        g3d_cfg = (
+            "src/configs/deepgaitv2_gait3d_pretrain.yaml"
+            if args.profile == "deepgaitv2"
+            else "src/configs/gaitgl_gait3d_pretrain.yaml"
+        )
         cmd_g3d = [
             py,
             "src/train_gait3d.py",
             "--config",
-            "src/configs/gaitgl_gait3d_pretrain.yaml",
+            g3d_cfg,
             "--pkl-root",
             args.gait3d_pkl_dir,
             "--split-json",
@@ -195,7 +227,7 @@ def main():
         fold_out_root.mkdir(parents=True, exist_ok=True)
         print(f"\n==================== OE3 FOLD {k} ({args.profile}) ====================")
 
-        if args.profile == "contiguous" and args.oe2_root:
+        if args.profile in ("contiguous", "deepgaitv2") and args.oe2_root:
             oe2_exp = f"oe2_{args.oe2_exp_name}"
             oe2_out_dir = fold_out_root / oe2_exp
             oe2_eval_json = oe2_out_dir / "categorized_eval_oe2_visual.json"
@@ -203,11 +235,12 @@ def main():
                 oe2_ckpt = Path(args.oe2_root) / f"fold_{k}" / args.oe2_exp_name / "checkpoints" / "best.pth"
                 if not oe2_ckpt.is_file():
                     raise FileNotFoundError(f"[Fold {k}] Missing OE2 checkpoint: {oe2_ckpt}")
+                is_contig = args.profile == "contiguous"
                 oe2_cmd = [
                     py,
                     "src/evaluate_oe3.py",
                     "--config",
-                    "src/configs/multimodal_cross_attn_contiguous.yaml",
+                    "src/configs/multimodal_cross_attn_contiguous.yaml" if is_contig else "src/configs/multimodal_cross_attn_deepgaitv2.yaml",
                     "--checkpoint",
                     str(oe2_ckpt),
                     "--mode",
@@ -225,22 +258,23 @@ def main():
                     "--output-dir",
                     str(oe2_out_dir),
                     "--grouping-mode",
-                    "contiguous_run",
-                    "--eval-full-run",
+                    "contiguous_run" if is_contig else "cycle",
                     "--sequence-len",
-                    "30",
+                    "30" if is_contig else "16",
                     "--rgb-sequence-len",
                     "16",
                     "--save-embeddings",
                 ]
+                if is_contig:
+                    oe2_cmd.append("--eval-full-run")
                 run_cmd(oe2_cmd, env=env, cwd=repo_root)
 
-        cfg_key = "config_contiguous" if args.profile == "contiguous" else "config_cycle"
+        cfg_key = f"config_{args.profile}"
         for m_key in ordered_models:
             spec = MODEL_REGISTRY[m_key]
             spec_config = spec[cfg_key]
             kind = spec["kind"]
-            exp_name = spec["exp_name"]
+            exp_name = resolve_exp_name(spec, args.profile)
             exp_dir = fold_out_root / exp_name
             ckpt_path = exp_dir / "checkpoints" / "best.pth"
             eval_json = exp_dir / f"categorized_eval_{kind}.json"
@@ -280,7 +314,7 @@ def main():
                     oe2_ckpt = Path(args.oe2_root) / f"fold_{k}" / args.oe2_exp_name / "checkpoints" / "best.pth"
                     if not oe2_ckpt.is_file():
                         raise FileNotFoundError(f"[Fold {k}] Missing OE2 ViT checkpoint: {oe2_ckpt}")
-                    gait_ckpt = select_best_gait_ckpt(fold_out_root, args.gait_source)
+                    gait_ckpt = select_best_gait_ckpt(fold_out_root, args.gait_source, profile=args.profile)
                     train_cmd = [
                         py,
                         "src/train_multimodal.py",
@@ -332,18 +366,18 @@ def main():
                 "--output-dir",
                 str(exp_dir),
             ]
-            if args.save_embeddings or args.profile == "contiguous":
+            if args.save_embeddings or args.profile in ("contiguous", "deepgaitv2"):
                 eval_cmd.append("--save-embeddings")
-            if args.profile == "contiguous" and kind == "multimodal":
+            if args.profile in ("contiguous", "deepgaitv2") and kind == "multimodal":
                 eval_cmd.append("--run-causal-ablation")
             run_cmd(eval_cmd, env=env, cwd=repo_root)
 
     agg_cmd = [py, "src/aggregate_5fold.py", "--exp-root", str(output_root)]
-    if args.oe2_root and args.profile != "contiguous":
+    if args.oe2_root and args.profile == "cycle":
         agg_cmd.extend(["--oe2-root", args.oe2_root, "--oe2-baseline-key", args.oe2_exp_name])
     run_cmd(agg_cmd, env=env, cwd=repo_root)
 
-    if args.profile == "contiguous":
+    if args.profile in ("contiguous", "deepgaitv2"):
         trk_cmd = [
             py,
             "src/evaluate_tracklet_5fold.py",

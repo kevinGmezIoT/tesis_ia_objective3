@@ -18,7 +18,7 @@ import yaml
 from data.gait_dataset import SGREIDGaitDataset
 from data.sampler import BalancedPKSampler
 from losses.reid_losses import BatchAllTripletLoss, CrossEntropyLabelSmooth, SeparatePartTripletLoss
-from models.gaitgl import GaitGLNet
+from models.gait_factory import build_gait_model
 from utils.amp_compat import amp_autocast, get_device_label, make_grad_scaler, resolve_device
 from utils.reid_metrics import calculate_inter_intra_ratio, calculate_reid_metrics, parse_cam_ids
 
@@ -183,12 +183,21 @@ def main():
     val_bs = 1 if eval_full_run else max(32, batch_size)
     val_loader = DataLoader(val_ds, batch_size=val_bs, shuffle=False, num_workers=num_workers)
 
-    model = GaitGLNet(
+    gait_arch = str(cfg["model"].get("gait_arch", "gaitgl"))
+    gait_layers = tuple(cfg["model"].get("layers", [1, 4, 4, 1]))
+    gait_channels = tuple(cfg["model"].get("channels", [64, 128, 256, 512]))
+    gait_cosine_scale = float(cfg["model"].get("cosine_scale", 16.0))
+
+    model = build_gait_model(
+        gait_arch=gait_arch,
         part_dim=int(cfg["model"].get("part_dim", 256)),
         embed_dim=int(cfg["model"].get("embed_dim", 512)),
         num_classes=train_ds.num_classes,
         use_bn3d=bool(cfg["model"].get("use_bn3d", True)),
         dropout=float(cfg["model"].get("dropout", 0.1)),
+        layers=gait_layers,
+        channels=gait_channels,
+        cosine_scale=gait_cosine_scale,
     )
     ckpt_in = cfg["model"].get("pretrained_ckpt")
     if ckpt_in:
@@ -200,13 +209,24 @@ def main():
     tri_part_fn = SeparatePartTripletLoss(margin=float(cfg["loss"]["triplet"]["margin"]))
 
     opt_cfg = cfg["train"]["optimizer"]
+    opt_type = str(opt_cfg.get("type", "adamw")).lower()
     base_lr = float(opt_cfg["lr"])
     backbone_mult = float(opt_cfg.get("backbone_lr_mult", 0.2 if ckpt_in else 1.0))
-    optimizer = optim.AdamW(
-        model.get_param_groups(base_lr=base_lr, backbone_lr_mult=backbone_mult, include_frozen=True),
-        lr=base_lr,
-        weight_decay=float(opt_cfg.get("weight_decay", 5e-4)),
-    )
+    param_groups = model.get_param_groups(base_lr=base_lr, backbone_lr_mult=backbone_mult, include_frozen=True)
+    if opt_type == "sgd":
+        optimizer = optim.SGD(
+            param_groups,
+            lr=base_lr,
+            momentum=float(opt_cfg.get("momentum", 0.9)),
+            weight_decay=float(opt_cfg.get("weight_decay", 5e-4)),
+            nesterov=bool(opt_cfg.get("nesterov", True)),
+        )
+    else:
+        optimizer = optim.AdamW(
+            param_groups,
+            lr=base_lr,
+            weight_decay=float(opt_cfg.get("weight_decay", 5e-4)),
+        )
 
     total_epochs = int(cfg["train"]["epochs"])
     warmup_epochs = int(cfg["train"].get("warmup_epochs", 3))
@@ -329,6 +349,10 @@ def main():
             "num_classes": train_ds.num_classes,
             "embed_dim": int(cfg["model"]["embed_dim"]),
             "part_dim": int(cfg["model"].get("part_dim", 256)),
+            "gait_arch": gait_arch,
+            "layers": list(gait_layers),
+            "channels": list(gait_channels),
+            "cosine_scale": gait_cosine_scale,
             "grouping_mode": grouping_mode,
             "max_frame_gap": max_frame_gap,
             "eval_full_run": eval_full_run,

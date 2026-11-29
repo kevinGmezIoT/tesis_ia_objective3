@@ -1,0 +1,61 @@
+experiment:
+  name: multimodal_cross_attn_deepgaitv2
+  output_root: outputs/oe3_deepgaitv2_5fold
+  seed: 42
+
+data:
+  root: D:/tesis_dev/result1/dataset/output
+  sil_cache_dir: processed/silhouettes_64x44
+  index_csv: processed/splits_5fold/fold_0.csv
+  grouping_mode: cycle
+  image_size: [256, 128]
+  sequence_len: 16
+  rgb_sequence_len: 16
+  num_workers: 4
+  color_jitter: true
+  max_instances_per_pid: 32
+
+model:
+  fusion_type: cross_attention
+  vit_backbone: vit_small_patch16_224
+  vit_dropout: 0.1
+  gait_arch: deepgaitv2_p3d
+  gait_layers: [1, 4, 4, 1]
+  gait_channels: [64, 128, 256, 512]
+  gait_part_dim: 256
+  gait_cosine_scale: 16.0
+  gait_dropout: 0.15
+  fusion_dropout: 0.15
+  embed_dim: 512
+  max_gate: 0.5
+  cosine_scale: 16.0
+  init_gate_logit: -2.0
+
+train:
+  epochs: 20
+  stage1_fusion_only_epochs: 10
+  stage2_mode: joint_gait_only
+  hard_visual_mining: true
+  hard_pair_prob: 0.7
+  hard_top_k: 3
+  val_freq: 1
+  warmup_epochs: 2
+  p_drop_rgb: 0.0
+  p_drop_gait: 0.15
+  batch:
+    P: 4
+    K: 4
+  optimizer:
+    fusion_lr: 0.0003
+    backbone_lr: 0.00001
+    weight_decay: 0.05
+
+loss:
+  ce:
+    label_smoothing: 0.1
+    weight: 1.0
+  triplet:
+    margin: 0.25
+    weight: 1.0
+  aux_cross_ce_weight: 0.25
+  aux_gait_ce_weight: 0.15
