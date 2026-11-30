@@ -174,7 +174,9 @@ def main():
             return (3, ml)
         if "cross" in ml:
             return (4, ml)
-        return (5, ml)
+        if "late_fusion" in ml:
+            return (5, ml)
+        return (6, ml)
 
     all_model_keys = sorted(raw_keys, key=model_sort_key)
 

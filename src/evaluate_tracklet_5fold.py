@@ -270,8 +270,10 @@ def main():
         "deepgaitv2_gait3d_ft_sgreid",
         "multimodal_concat_mlp_sgreid",
         "multimodal_cross_attn_sgreid",
+        "multimodal_late_fusion_sgreid",
         "multimodal_concat_mlp_deepgaitv2",
         "multimodal_cross_attn_deepgaitv2",
+        "multimodal_late_fusion_deepgaitv2",
     ]
 
     found_models = set()
